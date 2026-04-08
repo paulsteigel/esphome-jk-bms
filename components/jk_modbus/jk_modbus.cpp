@@ -14,8 +14,10 @@ static const uint8_t FUNCTION_PASSWORD = 0x05;
 static const uint8_t FUNCTION_READ_ALL_REGISTERS = 0x06;
 
 static const uint8_t ADDRESS_READ_ALL = 0x00;
-
 static const uint8_t FRAME_SOURCE_GPS = 0x02;
+
+// Giới hạn tối đa để tránh buffer tràn khi IDF nạp nhanh hơn
+static const size_t MAX_BUFFER_SIZE = 512;
 
 void JkModbus::setup() {
   if (this->flow_control_pin_ != nullptr) {
@@ -26,20 +28,31 @@ void JkModbus::setup() {
 void JkModbus::loop() {
   const uint32_t now = millis();
   if (now - this->last_jk_modbus_byte_ > this->rx_timeout_) {
-    ESP_LOGVV(TAG, "Buffer cleared due to timeout: %s",
-              format_hex_pretty(&this->rx_buffer_.front(), this->rx_buffer_.size()).c_str());
-    this->rx_buffer_.clear();
+    if (!this->rx_buffer_.empty()) {
+      ESP_LOGVV(TAG, "Buffer cleared due to timeout: %s",
+                format_hex_pretty(&this->rx_buffer_.front(), this->rx_buffer_.size()).c_str());
+      this->rx_buffer_.clear();
+    }
     this->last_jk_modbus_byte_ = now;
   }
 
   while (this->available()) {
     uint8_t byte;
     this->read_byte(&byte);
+
+    // Phòng tránh buffer overflow trong môi trường IDF
+    if (this->rx_buffer_.size() >= MAX_BUFFER_SIZE) {
+      ESP_LOGW(TAG, "Buffer overflow, clearing (%d bytes)", this->rx_buffer_.size());
+      this->rx_buffer_.clear();
+    }
+
     if (this->parse_jk_modbus_byte_(byte)) {
       this->last_jk_modbus_byte_ = now;
     } else {
-      ESP_LOGVV(TAG, "Buffer cleared due to reset: %s",
-                format_hex_pretty(&this->rx_buffer_.front(), this->rx_buffer_.size()).c_str());
+      if (!this->rx_buffer_.empty()) {
+        ESP_LOGVV(TAG, "Buffer cleared due to reset: %s",
+                  format_hex_pretty(&this->rx_buffer_.front(), this->rx_buffer_.size()).c_str());
+      }
       this->rx_buffer_.clear();
     }
   }
@@ -60,41 +73,41 @@ bool JkModbus::parse_jk_modbus_byte_(uint8_t byte) {
 
   // Byte 0: Start sequence (0x4E)
   if (at == 0) {
-    // return false to reset buffer
     return raw[0] == 0x4E;
   }
-  uint8_t address = raw[0];
 
   // Byte 1: Start sequence (0x57)
   if (at == 1) {
     if (raw[0] != 0x4E || raw[1] != 0x57) {
       ESP_LOGW(TAG, "Invalid header: 0x%02X 0x%02X", raw[0], raw[1]);
-
-      // return false to reset buffer
       return false;
     }
-
     return true;
   }
 
-  // Byte 2: Size (low byte)
+  // Byte 2: Size high byte
   if (at == 2)
     return true;
 
-  // Byte 3: Size (high byte)
+  // Byte 3: Size low byte
   if (at == 3)
     return true;
-  uint16_t data_len = (uint16_t(raw[2]) << 8 | (uint16_t(raw[2 + 1]) << 0));
 
-  // data_len: CRC_LO (over all bytes)
+  uint16_t data_len = (uint16_t(raw[2]) << 8) | uint16_t(raw[3]);
+
+  // Kiểm tra data_len hợp lệ để tránh treo trong IDF
+  if (data_len < 11 || data_len > MAX_BUFFER_SIZE) {
+    ESP_LOGW(TAG, "Invalid data_len: %d, clearing buffer", data_len);
+    return false;
+  }
+
   if (at <= data_len)
     return true;
 
   uint8_t function = raw[8];
 
-  // data_len+1: CRC_HI (over all bytes)
   uint16_t computed_crc = chksum(raw, data_len);
-  uint16_t remote_crc = uint16_t(raw[data_len]) << 8 | (uint16_t(raw[data_len + 1]) << 0);
+  uint16_t remote_crc = (uint16_t(raw[data_len]) << 8) | uint16_t(raw[data_len + 1]);
   if (computed_crc != remote_crc) {
     ESP_LOGW(TAG, "CRC check failed! 0x%04X != 0x%04X", computed_crc, remote_crc);
     return false;
@@ -104,16 +117,15 @@ bool JkModbus::parse_jk_modbus_byte_(uint8_t byte) {
 
   bool found = false;
   for (auto *device : this->devices_) {
-    if (device->address_ == address) {
+    if (device->address_ == raw[0]) {
       device->on_jk_modbus_data(function, data);
       found = true;
     }
   }
   if (!found) {
-    ESP_LOGW(TAG, "Got JkModbus frame from unknown address 0x%02X!", address);
+    ESP_LOGW(TAG, "Got JkModbus frame from unknown address 0x%02X!", raw[0]);
   }
 
-  // return false to reset buffer
   return false;
 }
 
@@ -122,36 +134,36 @@ void JkModbus::dump_config() {
   ESP_LOGCONFIG(TAG, "  RX timeout: %d ms", this->rx_timeout_);
   LOG_PIN("  Flow Control Pin: ", this->flow_control_pin_);
 }
+
 float JkModbus::get_setup_priority() const {
-  // After UART bus
   return setup_priority::BUS - 1.0f;
 }
 
 void JkModbus::send(uint8_t function, uint8_t address, uint8_t value) {
   uint8_t frame[22];
-  frame[0] = 0x4E;      // start sequence
-  frame[1] = 0x57;      // start sequence
-  frame[2] = 0x00;      // data length lb
-  frame[3] = 0x14;      // data length hb
-  frame[4] = 0x00;      // bms terminal number
-  frame[5] = 0x00;      // bms terminal number
-  frame[6] = 0x00;      // bms terminal number
-  frame[7] = 0x00;      // bms terminal number
-  frame[8] = function;  // command word: 0x01 (activation), 0x02 (write), 0x03 (read), 0x05 (password), 0x06 (read all)
-  frame[9] = FRAME_SOURCE_GPS;  // frame source: 0x00 (bms), 0x01 (bluetooth), 0x02 (gps), 0x03 (computer)
-  frame[10] = 0x00;             // frame type: 0x00 (read data), 0x01 (reply frame), 0x02 (BMS active upload)
-  frame[11] = address;          // register: 0x00 (read all registers), 0x8E...0xBF (holding registers)
-  frame[12] = value;            // data
-  frame[13] = 0x00;             // record number
-  frame[14] = 0x00;             // record number
-  frame[15] = 0x00;             // record number
-  frame[16] = 0x00;             // record number
-  frame[17] = 0x68;             // end sequence
+  frame[0] = 0x4E;
+  frame[1] = 0x57;
+  frame[2] = 0x00;
+  frame[3] = 0x14;
+  frame[4] = 0x00;
+  frame[5] = 0x00;
+  frame[6] = 0x00;
+  frame[7] = 0x00;
+  frame[8] = function;
+  frame[9] = FRAME_SOURCE_GPS;
+  frame[10] = 0x00;
+  frame[11] = address;
+  frame[12] = value;
+  frame[13] = 0x00;
+  frame[14] = 0x00;
+  frame[15] = 0x00;
+  frame[16] = 0x00;
+  frame[17] = 0x68;
   auto crc = chksum(frame, 18);
-  frame[18] = 0x00;  // crc unused
-  frame[19] = 0x00;  // crc unused
+  frame[18] = 0x00;
+  frame[19] = 0x00;
   frame[20] = crc >> 8;
-  frame[21] = crc >> 0;
+  frame[21] = crc & 0xFF;
 
   if (this->flow_control_pin_ != nullptr)
     this->flow_control_pin_->digital_write(true);
@@ -163,39 +175,41 @@ void JkModbus::send(uint8_t function, uint8_t address, uint8_t value) {
     this->flow_control_pin_->digital_write(false);
 }
 
-void JkModbus::authenticate_() { this->send(FUNCTION_PASSWORD, 0x00, 0x00); }
+void JkModbus::authenticate_() {
+  this->send(FUNCTION_PASSWORD, 0x00, 0x00);
+}
 
 void JkModbus::write_register(uint8_t address, uint8_t value) {
   this->authenticate_();
-  delay(150);  // NOLINT
+  // Dùng delay() của ESPHome HAL — hoạt động trong cả Arduino lẫn IDF
+  delay(150);
   this->send(FUNCTION_WRITE_REGISTER, address, value);
 }
 
 void JkModbus::read_registers() {
   uint8_t frame[21];
-  frame[0] = 0x4E;                         // start sequence
-  frame[1] = 0x57;                         // start sequence
-  frame[2] = 0x00;                         // data length lb
-  frame[3] = 0x13;                         // data length hb
-  frame[4] = 0x00;                         // bms terminal number
-  frame[5] = 0x00;                         // bms terminal number
-  frame[6] = 0x00;                         // bms terminal number
-  frame[7] = 0x00;                         // bms terminal number
-  frame[8] = FUNCTION_READ_ALL_REGISTERS;  // command word: 0x01 (activation), 0x02 (write), 0x03 (read), 0x05
-                                           // (password), 0x06 (read all)
-  frame[9] = FRAME_SOURCE_GPS;             // frame source: 0x00 (bms), 0x01 (bluetooth), 0x02 (gps), 0x03 (computer)
-  frame[10] = 0x00;                        // frame type: 0x00 (read data), 0x01 (reply frame), 0x02 (BMS active upload)
-  frame[11] = ADDRESS_READ_ALL;            // register: 0x00 (read all registers), 0x8E...0xBF (holding registers)
-  frame[12] = 0x00;                        // record number
-  frame[13] = 0x00;                        // record number
-  frame[14] = 0x00;                        // record number
-  frame[15] = 0x00;                        // record number
-  frame[16] = 0x68;                        // end sequence
+  frame[0] = 0x4E;
+  frame[1] = 0x57;
+  frame[2] = 0x00;
+  frame[3] = 0x13;
+  frame[4] = 0x00;
+  frame[5] = 0x00;
+  frame[6] = 0x00;
+  frame[7] = 0x00;
+  frame[8] = FUNCTION_READ_ALL_REGISTERS;
+  frame[9] = FRAME_SOURCE_GPS;
+  frame[10] = 0x00;
+  frame[11] = ADDRESS_READ_ALL;
+  frame[12] = 0x00;
+  frame[13] = 0x00;
+  frame[14] = 0x00;
+  frame[15] = 0x00;
+  frame[16] = 0x68;
   auto crc = chksum(frame, 17);
-  frame[17] = 0x00;  // crc unused
-  frame[18] = 0x00;  // crc unused
+  frame[17] = 0x00;
+  frame[18] = 0x00;
   frame[19] = crc >> 8;
-  frame[20] = crc >> 0;
+  frame[20] = crc & 0xFF;
 
   if (this->flow_control_pin_ != nullptr)
     this->flow_control_pin_->digital_write(true);

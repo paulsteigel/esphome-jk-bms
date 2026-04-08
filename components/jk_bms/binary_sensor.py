@@ -1,21 +1,16 @@
 import esphome.codegen as cg
 from esphome.components import binary_sensor
 import esphome.config_validation as cv
-from esphome.const import CONF_ID, DEVICE_CLASS_CONNECTIVITY, ENTITY_CATEGORY_DIAGNOSTIC
+from esphome.const import DEVICE_CLASS_CONNECTIVITY, ENTITY_CATEGORY_DIAGNOSTIC
 
 from . import CONF_JK_BMS_ID, JK_BMS_COMPONENT_SCHEMA
 from .const import CONF_CHARGING, CONF_DISCHARGING
 
 DEPENDENCIES = ["jk_bms"]
-
 CODEOWNERS = ["@syssi"]
 
-CONF_CHARGING_SWITCH = (
-    "charging_switch"  # @DEPRECATED and superseded by switch.charging
-)
-CONF_DISCHARGING_SWITCH = (
-    "discharging_switch"  # @DEPRECATED and superseded by switch.discharging
-)
+CONF_CHARGING_SWITCH = "charging_switch"
+CONF_DISCHARGING_SWITCH = "discharging_switch"
 CONF_BALANCING = "balancing"
 CONF_BALANCING_SWITCH = "balancing_switch"
 CONF_DEDICATED_CHARGER_SWITCH = "dedicated_charger_switch"
@@ -43,25 +38,25 @@ BINARY_SENSORS = [
 CONFIG_SCHEMA = JK_BMS_COMPONENT_SCHEMA.extend(
     {
         cv.Optional(CONF_CHARGING): binary_sensor.binary_sensor_schema(
-            icon=ICON_CHARGING
+            icon=ICON_CHARGING,
         ),
         cv.Optional(CONF_CHARGING_SWITCH): binary_sensor.binary_sensor_schema(
-            icon=ICON_CHARGING_SWITCH
+            icon=ICON_CHARGING_SWITCH,
         ),
         cv.Optional(CONF_DISCHARGING): binary_sensor.binary_sensor_schema(
-            icon=ICON_DISCHARGING
+            icon=ICON_DISCHARGING,
         ),
         cv.Optional(CONF_DISCHARGING_SWITCH): binary_sensor.binary_sensor_schema(
-            icon=ICON_DISCHARGING_SWITCH
+            icon=ICON_DISCHARGING_SWITCH,
         ),
         cv.Optional(CONF_BALANCING): binary_sensor.binary_sensor_schema(
-            icon=ICON_BALANCING
+            icon=ICON_BALANCING,
         ),
         cv.Optional(CONF_BALANCING_SWITCH): binary_sensor.binary_sensor_schema(
-            icon=ICON_BALANCING_SWITCH
+            icon=ICON_BALANCING_SWITCH,
         ),
         cv.Optional(CONF_DEDICATED_CHARGER_SWITCH): binary_sensor.binary_sensor_schema(
-            icon=ICON_DEDICATED_CHARGER_SWITCH
+            icon=ICON_DEDICATED_CHARGER_SWITCH,
         ),
         cv.Optional(CONF_ONLINE_STATUS): binary_sensor.binary_sensor_schema(
             device_class=DEVICE_CLASS_CONNECTIVITY,
@@ -76,6 +71,6 @@ async def to_code(config):
     for key in BINARY_SENSORS:
         if key in config:
             conf = config[key]
-            sens = cg.new_Pvariable(conf[CONF_ID])
-            await binary_sensor.register_binary_sensor(sens, conf)
+            # Dùng API mới thay vì cg.new_Pvariable + register_binary_sensor
+            sens = await binary_sensor.new_binary_sensor(conf)
             cg.add(getattr(hub, f"set_{key}_binary_sensor")(sens))
