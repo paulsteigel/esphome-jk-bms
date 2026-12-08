@@ -6,6 +6,7 @@
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/switch/switch.h"
 #include "esphome/components/jk_modbus/jk_modbus.h"
+#include "jk_bms_frame.h"
 
 namespace esphome {
 namespace jk_bms {
@@ -338,6 +339,8 @@ class JkBms : public PollingComponent, public jk_modbus::JkModbusDevice {
   uint8_t no_response_count_{0};
 
   void on_status_data_(const std::vector<uint8_t> &data);
+  void publish_cells_(const JkStatusFrame &frame);
+  void publish_status_(const JkStatusTail &tail);
   void publish_state_(binary_sensor::BinarySensor *binary_sensor, const bool &state);
   void publish_state_(sensor::Sensor *sensor, float value);
   void publish_state_(switch_::Switch *obj, const bool &state);

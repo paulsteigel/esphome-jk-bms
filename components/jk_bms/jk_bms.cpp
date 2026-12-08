@@ -1,4 +1,5 @@
 #include "jk_bms.h"
+#include "jk_bms_frame.h"
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
 
@@ -62,40 +63,26 @@ void JkBms::on_jk_modbus_data(const uint8_t &function, const std::vector<uint8_t
            format_hex_pretty(&data.front(), data.size()).c_str());
 }
 
+// ---------------------------------------------------------------------------
+// ENTITY layer: the frame has already been validated and decoded by the reader
+// (jk_bms_frame.h). Everything below only scales values and publishes them.
+// ---------------------------------------------------------------------------
 void JkBms::on_status_data_(const std::vector<uint8_t> &data) {
-  auto jk_get_16bit = [&](size_t i) -> uint16_t { return (uint16_t(data[i + 0]) << 8) | (uint16_t(data[i + 1]) << 0); };
-  auto jk_get_32bit = [&](size_t i) -> uint32_t {
-    return (uint32_t(jk_get_16bit(i + 0)) << 16) | (uint32_t(jk_get_16bit(i + 2)) << 0);
-  };
+  JkStatusFrame frame;
+  const JkFrameError err = frame.parse(data.data(), data.size());
+  if (err != JkFrameError::OK) {
+    ESP_LOGW(TAG, "Status frame dropped (%zu bytes): %s", data.size(), jk_frame_error_str(err));
+    return;
+  }
 
   ESP_LOGI(TAG, "Status frame received");
 
-  // Status request
-  // -> 0x4E 0x57 0x00 0x13 0x00 0x00 0x00 0x00 0x06 0x03 0x00 0x00 0x00 0x00 0x00 0x00 0x68 0x00 0x00 0x01 0x29
-  //
-  // Status response
-  // <- 0x4E 0x57 0x01 0x1B 0x00 0x00 0x00 0x00 0x06 0x00 0x01: Header
-  //
-  // *Data*
-  //
-  // Address Content: Description      Decoded content                         Coeff./Unit
-  // 0x79: Individual Cell voltage
-  // 0x2A: Cell count               42 / 3 bytes = 14 cells
-  // 0x01 0x0E 0xED: Cell 1         3821 * 0.001 = 3.821V                        0.001 V
-  // 0x02 0x0E 0xFA: Cell 2         3834 * 0.001 = 3.834V                        0.001 V
-  // 0x03 0x0E 0xF7: Cell 3         3831 * 0.001 = 3.831V                        0.001 V
-  // 0x04 0x0E 0xEC: Cell 4         ...                                          0.001 V
-  // 0x05 0x0E 0xF8: Cell 5         ...                                          0.001 V
-  // 0x06 0x0E 0xFA: Cell 6         ...                                          0.001 V
-  // 0x07 0x0E 0xF1: Cell 7         ...                                          0.001 V
-  // 0x08 0x0E 0xF8: Cell 8         ...                                          0.001 V
-  // 0x09 0x0E 0xE3: Cell 9         ...                                          0.001 V
-  // 0x0A 0x0E 0xFA: Cell 10        ...                                          0.001 V
-  // 0x0B 0x0E 0xF1: Cell 11        ...                                          0.001 V
-  // 0x0C 0x0E 0xFB: Cell 12        ...                                          0.001 V
-  // 0x0D 0x0E 0xFB: Cell 13        ...                                          0.001 V
-  // 0x0E 0x0E 0xF2: Cell 14        3826 * 0.001 = 3.826V                        0.001 V
-  uint8_t cells = data[1] / 3;
+  this->publish_cells_(frame);
+  this->publish_status_(frame.tail());
+}
+
+void JkBms::publish_cells_(const JkStatusFrame &frame) {
+  const uint8_t cells = frame.cell_count();
 
   float min_cell_voltage = 100.0f;
   float max_cell_voltage = -100.0f;
@@ -103,7 +90,7 @@ void JkBms::on_status_data_(const std::vector<uint8_t> &data) {
   uint8_t min_voltage_cell = 0;
   uint8_t max_voltage_cell = 0;
   for (uint8_t i = 0; i < cells; i++) {
-    float cell_voltage = (float) jk_get_16bit(i * 3 + 3) * 0.001f;
+    float cell_voltage = (float) frame.cell_millivolt(i) * 0.001f;
     average_cell_voltage = average_cell_voltage + cell_voltage;
     if (cell_voltage < min_cell_voltage) {
       min_cell_voltage = cell_voltage;
@@ -113,7 +100,9 @@ void JkBms::on_status_data_(const std::vector<uint8_t> &data) {
       max_cell_voltage = cell_voltage;
       max_voltage_cell = i + 1;
     }
-    this->publish_state_(this->cells_[i].cell_voltage_sensor_, cell_voltage);
+    // The protocol allows up to 32 cells, but only as many sensors as cells_ holds exist.
+    if (i < sizeof(this->cells_) / sizeof(this->cells_[0]))
+      this->publish_state_(this->cells_[i].cell_voltage_sensor_, cell_voltage);
   }
   average_cell_voltage = average_cell_voltage / cells;
 
@@ -123,26 +112,17 @@ void JkBms::on_status_data_(const std::vector<uint8_t> &data) {
   this->publish_state_(this->max_voltage_cell_sensor_, (float) max_voltage_cell);
   this->publish_state_(this->delta_cell_voltage_sensor_, max_cell_voltage - min_cell_voltage);
   this->publish_state_(this->average_cell_voltage_sensor_, average_cell_voltage);
+}
 
-  uint16_t offset = data[1] + 3;
+void JkBms::publish_status_(const JkStatusTail &t) {
+  this->publish_state_(this->power_tube_temperature_sensor_, get_temperature_(t.temp_power_tube.get()));
+  this->publish_state_(this->temperature_sensor_1_sensor_, get_temperature_(t.temp_sensor_1.get()));
+  this->publish_state_(this->temperature_sensor_2_sensor_, get_temperature_(t.temp_sensor_2.get()));
 
-  // 0x80 0x00 0x1D: Read power tube temperature                 29°C                      1.0 °C
-  // --->  99 = 99°C, 100 = 100°C, 101 = -1°C, 140 = -40°C
-  this->publish_state_(this->power_tube_temperature_sensor_, get_temperature_(jk_get_16bit(offset + 3 * 0)));
-
-  // 0x81 0x00 0x1E: Read the temperature in the battery box     30°C                      1.0 °C
-  this->publish_state_(this->temperature_sensor_1_sensor_, get_temperature_(jk_get_16bit(offset + 3 * 1)));
-
-  // 0x82 0x00 0x1C: Read battery temperature                    28°C                      1.0 °C
-  this->publish_state_(this->temperature_sensor_2_sensor_, get_temperature_(jk_get_16bit(offset + 3 * 2)));
-
-  // 0x83 0x14 0xEF: Total battery voltage                       5359 * 0.01 = 53.59V      0.01 V
-  float total_voltage = (float) jk_get_16bit(offset + 3 * 3) * 0.01f;
+  float total_voltage = (float) t.total_voltage.get() * 0.01f;
   this->publish_state_(this->total_voltage_sensor_, total_voltage);
 
-  // 0x84 0x80 0xD0: Current data                                32976                     0.01 A
-  // this->publish_state_(this->current_sensor_, get_current_(jk_get_16bit(offset + 3 * 4), 0x01) * 0.01f);
-  float current = get_current_(jk_get_16bit(offset + 3 * 4), data[offset + 84 + 3 * 45]) * 0.01f;
+  float current = get_current_(t.current.get(), t.protocol_version) * 0.01f;
   this->publish_state_(this->current_sensor_, current);
 
   float power = total_voltage * current;
@@ -150,236 +130,110 @@ void JkBms::on_status_data_(const std::vector<uint8_t> &data) {
   this->publish_state_(this->charging_power_sensor_, std::max(0.0f, power));               // 500W vs 0W -> 500W
   this->publish_state_(this->discharging_power_sensor_, std::abs(std::min(0.0f, power)));  // -500W vs 0W -> 500W
 
-  // 0x85 0x0F: Battery remaining capacity                       15 %
-  uint8_t raw_battery_remaining_capacity = data[offset + 3 * 5];
+  uint8_t raw_battery_remaining_capacity = t.soc;
   this->publish_state_(this->capacity_remaining_sensor_, (float) raw_battery_remaining_capacity);
+  this->publish_state_(this->temperature_sensors_sensor_, (float) t.temp_sensor_count);
+  this->publish_state_(this->charging_cycles_sensor_, (float) t.charging_cycles.get());
+  this->publish_state_(this->total_charging_cycle_capacity_sensor_, (float) t.total_charging_cycle_capacity.get());
+  this->publish_state_(this->battery_strings_sensor_, (float) t.battery_strings.get());
 
-  // 0x86 0x02: Number of battery temperature sensors             2                        1.0  count
-  this->publish_state_(this->temperature_sensors_sensor_, (float) data[offset + 2 + 3 * 5]);
-
-  // 0x87 0x00 0x04: Number of battery cycles                     4                        1.0  count
-  this->publish_state_(this->charging_cycles_sensor_, (float) jk_get_16bit(offset + 4 + 3 * 5));
-
-  // 0x89 0x00 0x00 0x00 0x00: Total battery cycle capacity
-  this->publish_state_(this->total_charging_cycle_capacity_sensor_, (float) jk_get_32bit(offset + 4 + 3 * 6));
-
-  // 0x8A 0x00 0x0E: Total number of battery strings             14                        1.0  count
-  this->publish_state_(this->battery_strings_sensor_, (float) jk_get_16bit(offset + 6 + 3 * 7));
-
-  // 0x8B 0x00 0x00: Battery warning message                     0000 0000 0000 0000
-  //
-  // Bit 0    Low capacity                                1 (alarm), 0 (normal)    warning
-  // Bit 1    Power tube overtemperature                  1 (alarm), 0 (normal)    alarm
-  // Bit 2    Charging overvoltage                        1 (alarm), 0 (normal)    alarm
-  // Bit 3    Discharging undervoltage                    1 (alarm), 0 (normal)    alarm
-  // Bit 4    Battery over temperature                    1 (alarm), 0 (normal)    alarm
-  // Bit 5    Charging overcurrent                        1 (alarm), 0 (normal)    alarm
-  // Bit 6    Discharging overcurrent                     1 (alarm), 0 (normal)    alarm
-  // Bit 7    Cell pressure difference                    1 (alarm), 0 (normal)    alarm
-  // Bit 8    Overtemperature alarm in the battery box    1 (alarm), 0 (normal)    alarm
-  // Bit 9    Battery low temperature                     1 (alarm), 0 (normal)    alarm
-  // Bit 10   Cell overvoltage                            1 (alarm), 0 (normal)    alarm
-  // Bit 11   Cell undervoltage                           1 (alarm), 0 (normal)    alarm
-  // Bit 12   309_A protection                            1 (alarm), 0 (normal)    alarm
-  // Bit 13   309_A protection                            1 (alarm), 0 (normal)    alarm
-  // Bit 14   Reserved
-  // Bit 15   Reserved
-  //
-  // Examples:
-  // 0x0001 = 00000000 00000001: Low capacity alarm
-  // 0x0002 = 00000000 00000010: MOS tube over-temperature alarm
-  // 0x0003 = 00000000 00000011: Low capacity alarm AND power tube over-temperature alarm
-  uint16_t raw_errors_bitmask = jk_get_16bit(offset + 6 + 3 * 8);
+  uint16_t raw_errors_bitmask = t.errors_bitmask.get();
   this->publish_state_(this->errors_bitmask_sensor_, (float) raw_errors_bitmask);
   this->publish_state_(this->errors_text_sensor_, this->error_bits_to_string_(raw_errors_bitmask));
 
-  // 0x8C 0x00 0x07: Battery status information                  0000 0000 0000 0111
-  // Bit 0: Charging enabled        1 (on), 0 (off)
-  // Bit 1: Discharging enabled     1 (on), 0 (off)
-  // Bit 2: Balancer enabled        1 (on), 0 (off)
-  // Bit 3: Battery dropped(?)      1 (normal), 0 (offline)
-  // Bit 4...15: Reserved
-
-  // Example: 0000 0000 0000 0111 -> Charging + Discharging + Balancer enabled
-  uint16_t raw_modes_bitmask = jk_get_16bit(offset + 6 + 3 * 9);
+  uint16_t raw_modes_bitmask = t.operation_mode_bitmask.get();
   this->publish_state_(this->operation_mode_bitmask_sensor_, (float) raw_modes_bitmask);
   this->publish_state_(this->operation_mode_text_sensor_, this->mode_bits_to_string_(raw_modes_bitmask));
   this->publish_state_(this->charging_binary_sensor_, check_bit_(raw_modes_bitmask, 1));
   this->publish_state_(this->discharging_binary_sensor_, check_bit_(raw_modes_bitmask, 2));
   this->publish_state_(this->balancing_binary_sensor_, check_bit_(raw_modes_bitmask, 4));
 
-  // 0x8E 0x16 0x26: Total voltage overvoltage protection        5670 * 0.01 = 56.70V     0.01 V
   this->publish_state_(this->total_voltage_overvoltage_protection_sensor_,
-                       (float) jk_get_16bit(offset + 6 + 3 * 10) * 0.01f);
-
-  // 0x8F 0x10 0xAE: Total voltage undervoltage protection       4270 * 0.01 = 42.70V     0.01 V
+                       (float) t.total_voltage_overvoltage_protection.get() * 0.01f);
   this->publish_state_(this->total_voltage_undervoltage_protection_sensor_,
-                       (float) jk_get_16bit(offset + 6 + 3 * 11) * 0.01f);
-
-  // 0x90 0x0F 0xD2: Cell overvoltage protection voltage         4050 * 0.001 = 4.050V     0.001 V
+                       (float) t.total_voltage_undervoltage_protection.get() * 0.01f);
   this->publish_state_(this->cell_voltage_overvoltage_protection_sensor_,
-                       (float) jk_get_16bit(offset + 6 + 3 * 12) * 0.001f);
-
-  // 0x91 0x0F 0xA0: Cell overvoltage recovery voltage           4000 * 0.001 = 4.000V     0.001 V
+                       (float) t.cell_voltage_overvoltage_protection.get() * 0.001f);
   this->publish_state_(this->cell_voltage_overvoltage_recovery_sensor_,
-                       (float) jk_get_16bit(offset + 6 + 3 * 13) * 0.001f);
-
-  // 0x92 0x00 0x05: Cell overvoltage protection delay            5s                         1.0 s
-  this->publish_state_(this->cell_voltage_overvoltage_delay_sensor_, (float) jk_get_16bit(offset + 6 + 3 * 14));
-
-  // 0x93 0x0B 0xEA: Cell undervoltage protection voltage        3050 * 0.001 = 3.050V     0.001 V
+                       (float) t.cell_voltage_overvoltage_recovery.get() * 0.001f);
+  this->publish_state_(this->cell_voltage_overvoltage_delay_sensor_, (float) t.cell_voltage_overvoltage_delay.get());
   this->publish_state_(this->cell_voltage_undervoltage_protection_sensor_,
-                       (float) jk_get_16bit(offset + 6 + 3 * 15) * 0.001f);
-
-  // 0x94 0x0C 0x1C: Cell undervoltage recovery voltage          3100 * 0.001 = 3.100V     0.001 V
+                       (float) t.cell_voltage_undervoltage_protection.get() * 0.001f);
   this->publish_state_(this->cell_voltage_undervoltage_recovery_sensor_,
-                       (float) jk_get_16bit(offset + 6 + 3 * 16) * 0.001f);
-
-  // 0x95 0x00 0x05: Cell undervoltage protection delay           5s                         1.0 s
-  this->publish_state_(this->cell_voltage_undervoltage_delay_sensor_, (float) jk_get_16bit(offset + 6 + 3 * 17));
-
-  // 0x96 0x01 0x2C: Cell pressure difference protection value    300 * 0.001 = 0.300V     0.001 V     0.000-1.000V
+                       (float) t.cell_voltage_undervoltage_recovery.get() * 0.001f);
+  this->publish_state_(this->cell_voltage_undervoltage_delay_sensor_,
+                       (float) t.cell_voltage_undervoltage_delay.get());
   this->publish_state_(this->cell_pressure_difference_protection_sensor_,
-                       (float) jk_get_16bit(offset + 6 + 3 * 18) * 0.001f);
-
-  // 0x97 0x00 0x07: Discharge overcurrent protection value       7A                         1.0 A
-  this->publish_state_(this->discharging_overcurrent_protection_sensor_, (float) jk_get_16bit(offset + 6 + 3 * 19));
-
-  // 0x98 0x00 0x03: Discharge overcurrent delay                  3s                         1.0 s
-  this->publish_state_(this->discharging_overcurrent_delay_sensor_, (float) jk_get_16bit(offset + 6 + 3 * 20));
-
-  // 0x99 0x00 0x05: Charging overcurrent protection value        5A                         1.0 A
-  this->publish_state_(this->charging_overcurrent_protection_sensor_, (float) jk_get_16bit(offset + 6 + 3 * 21));
-
-  // 0x9A 0x00 0x05: Charge overcurrent delay                     5s                         1.0 s
-  this->publish_state_(this->charging_overcurrent_delay_sensor_, (float) jk_get_16bit(offset + 6 + 3 * 22));
-
-  // 0x9B 0x0C 0xE4: Balanced starting voltage                   3300 * 0.001 = 3.300V     0.001 V
-  this->publish_state_(this->balance_starting_voltage_sensor_, (float) jk_get_16bit(offset + 6 + 3 * 23) * 0.001f);
-
-  // 0x9C 0x00 0x08: Balanced opening pressure difference           8 * 0.001 = 0.008V     0.001 V     0.01-1V
+                       (float) t.cell_pressure_difference_protection.get() * 0.001f);
+  this->publish_state_(this->discharging_overcurrent_protection_sensor_,
+                       (float) t.discharging_overcurrent_protection.get());
+  this->publish_state_(this->discharging_overcurrent_delay_sensor_, (float) t.discharging_overcurrent_delay.get());
+  this->publish_state_(this->charging_overcurrent_protection_sensor_, (float) t.charging_overcurrent_protection.get());
+  this->publish_state_(this->charging_overcurrent_delay_sensor_, (float) t.charging_overcurrent_delay.get());
+  this->publish_state_(this->balance_starting_voltage_sensor_, (float) t.balance_starting_voltage.get() * 0.001f);
   this->publish_state_(this->balance_opening_pressure_difference_sensor_,
-                       (float) jk_get_16bit(offset + 6 + 3 * 24) * 0.001f);
+                       (float) t.balance_opening_pressure_difference.get() * 0.001f);
 
-  // 0x9D 0x01: Active balance switch                              1 (on)                     Bool     0 (off), 1 (on)
-  this->publish_state_(this->balancing_switch_binary_sensor_, (bool) data[offset + 6 + 3 * 25]);
-  this->publish_state_(this->balancer_switch_, (bool) data[offset + 6 + 3 * 25]);
+  this->publish_state_(this->balancing_switch_binary_sensor_, (bool) t.balancing_switch);
+  this->publish_state_(this->balancer_switch_, (bool) t.balancing_switch);
 
-  // 0x9E 0x00 0x5A: Power tube temperature protection value                90°C            1.0 °C     0-100°C
-  this->publish_state_(this->power_tube_temperature_protection_sensor_, (float) jk_get_16bit(offset + 8 + 3 * 25));
-
-  // 0x9F 0x00 0x46: Power tube temperature recovery value                  70°C            1.0 °C     0-100°C
-  this->publish_state_(this->power_tube_temperature_recovery_sensor_, (float) jk_get_16bit(offset + 8 + 3 * 26));
-
-  // 0xA0 0x00 0x64: Temperature protection value in the battery box       100°C            1.0 °C     40-100°C
+  this->publish_state_(this->power_tube_temperature_protection_sensor_,
+                       (float) t.power_tube_temperature_protection.get());
+  this->publish_state_(this->power_tube_temperature_recovery_sensor_, (float) t.power_tube_temperature_recovery.get());
   this->publish_state_(this->temperature_sensor_temperature_protection_sensor_,
-                       (float) jk_get_16bit(offset + 8 + 3 * 27));
-
-  // 0xA1 0x00 0x64: Temperature recovery value in the battery box         100°C            1.0 °C     40-100°C
+                       (float) t.temperature_sensor_temperature_protection.get());
   this->publish_state_(this->temperature_sensor_temperature_recovery_sensor_,
-                       (float) jk_get_16bit(offset + 8 + 3 * 28));
-
-  // 0xA2 0x00 0x14: Battery temperature difference protection value        20°C            1.0 °C     5-10°C
+                       (float) t.temperature_sensor_temperature_recovery.get());
   this->publish_state_(this->temperature_sensor_temperature_difference_protection_sensor_,
-                       (float) jk_get_16bit(offset + 8 + 3 * 29));
-
-  // 0xA3 0x00 0x46: Battery charging high temperature protection value     70°C            1.0 °C     0-100°C
-  this->publish_state_(this->charging_high_temperature_protection_sensor_, (float) jk_get_16bit(offset + 8 + 3 * 30));
-
-  // 0xA4 0x00 0x46: Battery discharge high temperature protection value    70°C            1.0 °C     0-100°C
+                       (float) t.temperature_sensor_temperature_difference_protection.get());
+  this->publish_state_(this->charging_high_temperature_protection_sensor_,
+                       (float) t.charging_high_temperature_protection.get());
   this->publish_state_(this->discharging_high_temperature_protection_sensor_,
-                       (float) jk_get_16bit(offset + 8 + 3 * 31));
-
-  // 0xA5 0xFF 0xEC: Charging low temperature protection value             -20°C            1.0 °C     -45...25°C
+                       (float) t.discharging_high_temperature_protection.get());
   this->publish_state_(this->charging_low_temperature_protection_sensor_,
-                       (float) (int16_t) jk_get_16bit(offset + 8 + 3 * 32));
-
-  // 0xA6 0xFF 0xF6: Charging low temperature protection recovery value    -10°C            1.0 °C     -45...25°C
+                       (float) t.charging_low_temperature_protection.sget());
   this->publish_state_(this->charging_low_temperature_recovery_sensor_,
-                       (float) (int16_t) jk_get_16bit(offset + 8 + 3 * 33));
-
-  // 0xA7 0xFF 0xEC: Discharge low temperature protection value            -20°C            1.0 °C     -45...25°C
+                       (float) t.charging_low_temperature_recovery.sget());
   this->publish_state_(this->discharging_low_temperature_protection_sensor_,
-                       (float) (int16_t) jk_get_16bit(offset + 8 + 3 * 34));
-
-  // 0xA8 0xFF 0xF6: Discharge low temperature protection recovery value   -10°C            1.0 °C     -45...25°C
+                       (float) t.discharging_low_temperature_protection.sget());
   this->publish_state_(this->discharging_low_temperature_recovery_sensor_,
-                       (float) (int16_t) jk_get_16bit(offset + 8 + 3 * 35));
+                       (float) t.discharging_low_temperature_recovery.sget());
 
-  // 0xA9 0x0E: Battery string setting                                      14              1.0 count
-  // this->publish_state_(this->battery_string_setting_sensor_, (float) data[offset + 8 + 3 * 36]);
-  // 0xAA 0x00 0x00 0x02 0x30: Total battery capacity setting              560 Ah           1.0 Ah
-  uint32_t raw_total_battery_capacity_setting = jk_get_32bit(offset + 10 + 3 * 36);
+  uint32_t raw_total_battery_capacity_setting = t.total_battery_capacity_setting.get();
   this->publish_state_(this->total_battery_capacity_setting_sensor_, (float) raw_total_battery_capacity_setting);
   this->publish_state_(this->capacity_remaining_derived_sensor_,
                        (float) (raw_total_battery_capacity_setting * (raw_battery_remaining_capacity * 0.01f)));
 
-  // 0xAB 0x01: Charging MOS tube switch                                     1 (on)         Bool       0 (off), 1 (on)
-  this->publish_state_(this->charging_switch_binary_sensor_, (bool) data[offset + 15 + 3 * 36]);
-  this->publish_state_(this->charging_switch_, (bool) data[offset + 15 + 3 * 36]);
+  this->publish_state_(this->charging_switch_binary_sensor_, (bool) t.charging_switch);
+  this->publish_state_(this->charging_switch_, (bool) t.charging_switch);
+  this->publish_state_(this->discharging_switch_binary_sensor_, (bool) t.discharging_switch);
+  this->publish_state_(this->discharging_switch_, (bool) t.discharging_switch);
 
-  // 0xAC 0x01: Discharge MOS tube switch                                    1 (on)         Bool       0 (off), 1 (on)
-  this->publish_state_(this->discharging_switch_binary_sensor_, (bool) data[offset + 17 + 3 * 36]);
-  this->publish_state_(this->discharging_switch_, (bool) data[offset + 17 + 3 * 36]);
+  this->publish_state_(this->current_calibration_sensor_, (float) t.current_calibration.get() * 0.001f);
+  this->publish_state_(this->device_address_sensor_, (float) t.device_address);
 
-  // 0xAD 0x04 0x11: Current calibration                       1041mA * 0.001 = 1.041A     0.001 A     0.1-2.0A
-  this->publish_state_(this->current_calibration_sensor_, (float) jk_get_16bit(offset + 19 + 3 * 36) * 0.001f);
-
-  // 0xAE 0x01: Protection board address                                     1              1.0
-  this->publish_state_(this->device_address_sensor_, (float) data[offset + 19 + 3 * 37]);
-
-  // 0xAF 0x01: Battery Type                                                 1              1.0
-  // ---> 0 (lithium iron phosphate), 1 (ternary), 2 (lithium titanate)
-  uint8_t raw_battery_type = data[offset + 21 + 3 * 37];
-  if (raw_battery_type < BATTERY_TYPES_SIZE) {
-    this->publish_state_(this->battery_type_text_sensor_, BATTERY_TYPES[raw_battery_type]);
+  if (t.battery_type < BATTERY_TYPES_SIZE) {
+    this->publish_state_(this->battery_type_text_sensor_, BATTERY_TYPES[t.battery_type]);
   } else {
     this->publish_state_(this->battery_type_text_sensor_, "Unknown");
   }
 
-  // 0xB0 0x00 0x0A: Sleep waiting time                                      10s            1.0 s
-  this->publish_state_(this->sleep_wait_time_sensor_, (float) jk_get_16bit(offset + 23 + 3 * 37));
+  this->publish_state_(this->sleep_wait_time_sensor_, (float) t.sleep_wait_time.get());
+  this->publish_state_(this->alarm_low_volume_sensor_, (float) t.alarm_low_volume);
 
-  // 0xB1 0x14: Low volume alarm                                             20%            1.0 %      0-80%
-  this->publish_state_(this->alarm_low_volume_sensor_, (float) data[offset + 23 + 3 * 38]);
+  this->publish_state_(this->password_text_sensor_, std::string(t.password, sizeof(t.password)));
+  this->publish_state_(this->dedicated_charger_switch_binary_sensor_, (bool) t.dedicated_charger_switch);
+  this->publish_state_(this->device_type_text_sensor_, std::string(t.device_type, sizeof(t.device_type)));
 
-  // 0xB2 0x31 0x32 0x33 0x34 0x35 0x36 0x00 0x00 0x00 0x00: Modify parameter password
-  this->publish_state_(this->password_text_sensor_,
-                       std::string(data.begin() + offset + 25 + 3 * 38, data.begin() + offset + 35 + 3 * 38));
+  uint32_t raw_runtime_minutes = t.total_runtime_minutes.get();
+  this->publish_state_(this->total_runtime_sensor_, (float) raw_runtime_minutes * 0.0166666666667);
+  this->publish_state_(this->total_runtime_formatted_text_sensor_, format_total_runtime_(raw_runtime_minutes * 60));
 
-  // 0xB3 0x00: Dedicated charger switch                                     1 (on)         Bool       0 (off), 1 (on)
-  this->publish_state_(this->dedicated_charger_switch_binary_sensor_, (bool) data[offset + 36 + 3 * 38]);
-
-  // 0xB4 0x49 0x6E 0x70 0x75 0x74 0x20 0x55 0x73: Device ID code
-  this->publish_state_(this->device_type_text_sensor_,
-                       std::string(data.begin() + offset + 38 + 3 * 38, data.begin() + offset + 46 + 3 * 38));
-
-  // 0xB5 0x32 0x31 0x30 0x31: Date of manufacture
-  // 0xB6 0x00 0x00 0xE2 0x00: System working hours
-  this->publish_state_(this->total_runtime_sensor_, (float) jk_get_32bit(offset + 46 + 3 * 40) * 0.0166666666667);
-  this->publish_state_(this->total_runtime_formatted_text_sensor_,
-                       format_total_runtime_(jk_get_32bit(offset + 46 + 3 * 40) * 60));
-
-  // 0xB7 0x48 0x36 0x2E 0x58 0x5F 0x5F 0x53
-  //      0x36 0x2E 0x31 0x2E 0x33 0x53 0x5F 0x5F: Software version number
   this->publish_state_(this->software_version_text_sensor_,
-                       std::string(data.begin() + offset + 51 + 3 * 40, data.begin() + offset + 51 + 3 * 45));
-
-  // 0xB8 0x00: Whether to start current calibration
-  // 0xB9 0x00 0x00 0x00 0x00: Actual battery capacity
-  //   Firmware version >= 10.10 required
-  //   See https://github.com/syssi/esphome-jk-bms/issues/212 for details
-  this->publish_state_(this->actual_battery_capacity_sensor_, (float) jk_get_32bit(offset + 54 + 3 * 45));
-
-  // 0xBA 0x42 0x54 0x33 0x30 0x37 0x32 0x30 0x32 0x30 0x31 0x32 0x30
-  //      0x30 0x30 0x30 0x32 0x30 0x30 0x35 0x32 0x31 0x30 0x30 0x31: Manufacturer ID naming
-  this->publish_state_(this->manufacturer_text_sensor_,
-                       std::string(data.begin() + offset + 59 + 3 * 45, data.begin() + offset + 83 + 3 * 45));
-
-  // 0xC0 0x01: Protocol version number
-  this->publish_state_(this->protocol_version_sensor_, (float) data[offset + 84 + 3 * 45]);
-
-  // 00 00 00 00 68 00 00 54 D1: End of frame
+                       std::string(t.software_version, sizeof(t.software_version)));
+  this->publish_state_(this->actual_battery_capacity_sensor_, (float) t.actual_battery_capacity.get());
+  this->publish_state_(this->manufacturer_text_sensor_, std::string(t.manufacturer, sizeof(t.manufacturer)));
+  this->publish_state_(this->protocol_version_sensor_, (float) t.protocol_version);
 }
 
 void JkBms::update() {
